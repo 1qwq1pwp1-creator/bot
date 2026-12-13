@@ -4,6 +4,7 @@ import random
 import time
 from collections import deque
 from datetime import datetime, timedelta
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 import discord
@@ -86,6 +87,7 @@ async def setup_hook():
             author_ids.add(app.owner.id)
     except discord.HTTPException as e:
         print(f"⚠️ 無法取得機器人作者資訊：{e}")
+    bot.add_dynamic_items(ClaimRoleButton)  # 讓領取身分組的按鈕重啟後依然有效
     await bot.tree.sync()  # 註冊斜線指令
 
 
@@ -141,9 +143,14 @@ async def set_role(interaction: discord.Interaction, 身分組: discord.Role):
             ephemeral=True,
         )
         return
-    guild_cfg(interaction.guild_id)["auto_role"] = 身分組.id
+    cfg = guild_cfg(interaction.guild_id)
+    if cfg.get("auto_role") != 身分組.id:
+        cfg["auto_role_given"] = []  # 換了新的身分組，重新計算誰領過
+    cfg["auto_role"] = 身分組.id
     save_config()
-    await interaction.response.send_message(f"✅ 新成員將自動獲得 {身分組.mention}", ephemeral=True)
+    await interaction.response.send_message(
+        f"✅ 新成員將自動獲得 {身分組.mention}（每人只會給一次，退出再加入不會重複給）", ephemeral=True
+    )
 
 
 @bot.tree.command(name="關閉自動身分組", description="停止自動發放身分組")
@@ -277,7 +284,8 @@ async def help_command(interaction: discord.Interaction):
             "`/回覆列表`、`/新增回覆`、`/刪除回覆`、`/重設回覆`：自訂早安晚安的回覆內容\n"
             "`/管理員列表`：查看目前的管理員\n"
             "`/防詐開關`、`/設定防詐通知頻道`：設定防詐\n"
-            "`/防詐名單`、`/解除防詐`：查看並處理被防詐處理的成員"
+            "`/防詐名單`、`/解除防詐`：查看並處理被防詐處理的成員\n"
+            "`/建立領取按鈕`：建立讓成員點按鈕領取身分組的訊息"
         ),
         inline=False,
     )
@@ -348,13 +356,20 @@ async def punish_spammer(member: discord.Member, messages: list[discord.Message]
     # 1. 移除所有身分組，並記錄下來方便之後還原
     #    （先移除，因為帶有「管理員」權限的身分組會讓 Discord 拒絕禁言）
     removable = [r for r in member.roles if not r.is_default() and not r.managed and r < me.top_role]
+    blocked = [r for r in member.roles if not r.is_default() and r not in removable]  # 位階高於機器人或系統身分組
     removed: list[discord.Role] = []
     if removable:
         try:
             await member.remove_roles(*removable, reason=reason)
-            removed = removable
+            removed = list(removable)
         except discord.HTTPException:
-            pass
+            # 一次移除失敗就改成一個一個移除，能移除多少算多少
+            for r in removable:
+                try:
+                    await member.remove_roles(r, reason=reason)
+                    removed.append(r)
+                except discord.HTTPException:
+                    blocked.append(r)
     guild_cfg(guild.id).setdefault("quarantine", {})[str(member.id)] = {
         "roles": [r.id for r in removed],
         "time": int(time.time()),
@@ -388,6 +403,12 @@ async def punish_spammer(member: discord.Member, messages: list[discord.Message]
             pass
 
     # 4. 通知管理員
+    blocked_text = ""
+    if blocked:
+        blocked_text = (
+            "\n⚠️ 無法移除：" + "、".join(r.mention for r in blocked[:10])
+            + "（位階高於機器人，請把機器人的身分組拖到最上面）"
+        )
     embed = discord.Embed(
         title="🚨 防詐已觸發",
         description=f"{member.mention} 在 {SPAM_WINDOW} 秒內重複發送相同訊息 {len(messages)} 次。",
@@ -398,7 +419,7 @@ async def punish_spammer(member: discord.Member, messages: list[discord.Message]
         value=(
             f"禁言：{'✅ 已禁言 5 分鐘' if timed_out else '❌ 失敗：' + timeout_error}\n"
             f"刪除訊息：已刪除 {deleted}/{len(messages)} 則\n"
-            f"移除身分組：已移除 {len(removed)}/{len(removable)} 個"
+            f"移除身分組：已移除 {len(removed)}/{len(removed) + len(blocked)} 個{blocked_text}"
         ),
         inline=False,
     )
@@ -661,6 +682,112 @@ async def toggle_greetings(interaction: discord.Interaction, 啟用: bool):
     )
 
 
+# ---------- 領取身分組按鈕 ----------
+# 這些身分組帶有管理或處罰權限，不允許做成人人可領的按鈕，避免被拿來提權
+DANGEROUS_PERMS = [
+    "administrator", "manage_guild", "manage_roles", "manage_channels", "manage_webhooks",
+    "ban_members", "kick_members", "moderate_members", "manage_messages", "mention_everyone",
+]
+
+
+def is_dangerous_role(role: discord.Role) -> bool:
+    perms = role.permissions
+    return any(getattr(perms, name, False) for name in DANGEROUS_PERMS)
+
+
+class ClaimRoleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"claimrole:(?P<role_id>[0-9]+)"):
+    """身分組 ID 寫在按鈕的 custom_id 裡，所以機器人重啟後按鈕依然有效"""
+
+    def __init__(self, role_id: int, label: str = "領取身分組"):
+        super().__init__(
+            discord.ui.Button(label=label, style=discord.ButtonStyle.success, custom_id=f"claimrole:{role_id}")
+        )
+        self.role_id = role_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(int(match["role_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        member = interaction.user
+        role = guild.get_role(self.role_id) if guild else None
+
+        if role is None:
+            await interaction.response.send_message("❌ 這個身分組已經不存在了，請通知管理員。", ephemeral=True)
+            return
+        if str(member.id) in guild_cfg(guild.id).get("quarantine", {}):
+            await interaction.response.send_message("❌ 你目前正在被防詐處理中，無法領取身分組。", ephemeral=True)
+            return
+        if role.managed or role >= guild.me.top_role or is_dangerous_role(role):
+            await interaction.response.send_message("❌ 機器人無法發放這個身分組，請通知管理員。", ephemeral=True)
+            return
+
+        try:
+            if role in member.roles:
+                await member.remove_roles(role, reason="按鈕取消領取身分組")
+                await interaction.response.send_message(f"✅ 已移除身分組 {role.mention}", ephemeral=True)
+            else:
+                await member.add_roles(role, reason="按鈕領取身分組")
+                await interaction.response.send_message(f"✅ 已領取身分組 {role.mention}", ephemeral=True)
+        except discord.HTTPException:
+            await interaction.response.send_message("❌ 發放失敗，請通知管理員檢查機器人的權限。", ephemeral=True)
+
+
+@bot.tree.command(name="建立領取按鈕", description="建立一則訊息，讓成員點按鈕領取（再點一次取消）身分組")
+@app_commands.describe(
+    身分組="成員點按鈕要領取的身分組",
+    頻道="要發送的頻道（不填則發在目前頻道）",
+    標題="訊息標題（不填使用預設）",
+    說明="訊息說明文字（不填使用預設）",
+    按鈕文字="按鈕上的文字（不填使用預設）",
+)
+@admin_only()
+@app_commands.guild_only()
+async def create_claim_button(
+    interaction: discord.Interaction,
+    身分組: discord.Role,
+    頻道: Optional[discord.TextChannel] = None,
+    標題: Optional[str] = None,
+    說明: Optional[str] = None,
+    按鈕文字: Optional[str] = None,
+):
+    guild = interaction.guild
+    if 身分組.is_default() or 身分組.managed:
+        await interaction.response.send_message("❌ 這個身分組無法手動發放（@everyone 或機器人專用身分組）。", ephemeral=True)
+        return
+    if 身分組 >= guild.me.top_role:
+        await interaction.response.send_message(
+            f"❌ {身分組.mention} 的位置比我的身分組高，我無法發放。請先把我的身分組拖到它上方。", ephemeral=True
+        )
+        return
+    if is_dangerous_role(身分組):
+        await interaction.response.send_message(
+            f"❌ {身分組.mention} 帶有管理或處罰類權限，不能做成人人可領的按鈕。", ephemeral=True
+        )
+        return
+
+    target = 頻道 or interaction.channel
+    perms = target.permissions_for(guild.me)
+    if not (perms.send_messages and perms.embed_links):
+        await interaction.response.send_message(f"❌ 我在 {target.mention} 沒有「發送訊息」或「嵌入連結」權限。", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title=(標題 or "🎁 領取身分組")[:256],
+        description=(說明 or f"點下方按鈕領取 {身分組.mention}，再點一次可以取消。")[:2000],
+        color=身分組.color if 身分組.color.value else discord.Color.blurple(),
+    )
+    view = discord.ui.View(timeout=None)
+    view.add_item(ClaimRoleButton(身分組.id, (按鈕文字 or "領取身分組")[:80]))
+    try:
+        await target.send(embed=embed, view=view)
+    except discord.HTTPException:
+        await interaction.response.send_message("❌ 發送失敗，請檢查機器人在該頻道的權限。", ephemeral=True)
+        return
+    await interaction.response.send_message(f"✅ 已在 {target.mention} 建立 {身分組.mention} 的領取按鈕。", ephemeral=True)
+
+
 # ---------- 新成員加入 ----------
 def build_welcome_embed(member: discord.Member) -> discord.Embed:
     guild = member.guild
@@ -687,9 +814,12 @@ async def on_member_join(member: discord.Member):
 
     # 自動給身分組
     role = member.guild.get_role(cfg.get("auto_role", 0))
-    if role:
+    given = cfg.setdefault("auto_role_given", [])  # 已經領過自動身分組的成員，只給一次
+    if role and member.id not in given:
         try:
             await member.add_roles(role, reason="新成員自動身分組")
+            given.append(member.id)
+            save_config()
         except discord.HTTPException as e:
             print(f"⚠️ 給予身分組失敗（{member.guild.name}）：{e}")
 
