@@ -2,7 +2,8 @@ import json
 import os
 import random
 import time
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import discord
@@ -269,7 +270,9 @@ async def help_command(interaction: discord.Interaction):
             "`/關閉自動身分組`：停止自動發放身分組\n"
             "`/開關早晚安`：開啟或關閉早安晚安自動回覆\n"
             "`/回覆列表`、`/新增回覆`、`/刪除回覆`、`/重設回覆`：自訂早安晚安的回覆內容\n"
-            "`/管理員列表`：查看目前的管理員"
+            "`/管理員列表`：查看目前的管理員\n"
+            "`/防詐開關`、`/設定防詐通知頻道`：設定防詐\n"
+            "`/防詐名單`、`/解除防詐`：查看並處理被防詐處理的成員"
         ),
         inline=False,
     )
@@ -279,6 +282,208 @@ async def help_command(interaction: discord.Interaction):
         inline=False,
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# ---------- 防詐（重複洗版偵測）----------
+SPAM_THRESHOLD = 5                     # 相同訊息發送幾次就觸發
+SPAM_WINDOW = 15                       # 在幾秒內算「太快」
+TIMEOUT_DURATION = timedelta(minutes=5)  # 禁言時間（時間到自動解除；身分組要管理員用 /解除防詐 還原）
+spam_tracker: dict[tuple[int, int], deque] = {}
+spam_processing: set[tuple[int, int]] = set()
+
+
+def spam_key(message: discord.Message) -> str:
+    """把訊息轉成比對用的內容；純圖片/檔案則用檔名和大小"""
+    text = " ".join(message.content.lower().split())
+    if text:
+        return text
+    if message.attachments:
+        return "|".join(f"{a.filename}:{a.size}" for a in message.attachments)
+    return ""
+
+
+async def check_spam(message: discord.Message) -> bool:
+    """回傳 True 代表已觸發防詐處理"""
+    member = message.author
+    if not isinstance(member, discord.Member) or is_admin(member):
+        return False  # 作者、服主、管理員不受限制
+
+    key = spam_key(message)
+    if not key:
+        return False
+
+    uid = (message.guild.id, member.id)
+    if uid in spam_processing:
+        return True
+
+    now = time.time()
+    history = spam_tracker.setdefault(uid, deque(maxlen=30))
+    while history and now - history[0][0] > SPAM_WINDOW:
+        history.popleft()
+    history.append((now, key, message))
+
+    matches = [m for _, k, m in history if k == key]
+    if len(matches) < SPAM_THRESHOLD:
+        return False
+
+    spam_processing.add(uid)
+    try:
+        history.clear()
+        await punish_spammer(member, matches)
+    finally:
+        spam_processing.discard(uid)
+    return True
+
+
+async def punish_spammer(member: discord.Member, messages: list[discord.Message]):
+    guild = member.guild
+    me = guild.me
+    reason = "防詐：短時間內重複洗版"
+
+    # 1. 禁言
+    timed_out = False
+    try:
+        await member.timeout(TIMEOUT_DURATION, reason=reason)
+        timed_out = True
+    except discord.HTTPException:
+        pass
+
+    # 2. 刪除剛剛洗版的訊息
+    deleted = 0
+    for m in messages:
+        try:
+            await m.delete()
+            deleted += 1
+        except discord.HTTPException:
+            pass
+
+    # 3. 移除所有身分組，並記錄下來方便之後還原
+    removable = [r for r in member.roles if not r.is_default() and not r.managed and r < me.top_role]
+    removed: list[discord.Role] = []
+    if removable:
+        try:
+            await member.remove_roles(*removable, reason=reason)
+            removed = removable
+        except discord.HTTPException:
+            pass
+    guild_cfg(guild.id).setdefault("quarantine", {})[str(member.id)] = {
+        "roles": [r.id for r in removed],
+        "time": int(time.time()),
+    }
+    save_config()
+
+    # 4. 通知管理員
+    embed = discord.Embed(
+        title="🚨 防詐已觸發",
+        description=f"{member.mention} 在 {SPAM_WINDOW} 秒內重複發送相同訊息 {len(messages)} 次。",
+        color=discord.Color.red(),
+    )
+    embed.add_field(
+        name="處理結果",
+        value=(
+            f"禁言：{'✅ 已禁言 5 分鐘' if timed_out else '❌ 失敗（機器人權限不足或身分組位階不夠）'}\n"
+            f"刪除訊息：已刪除 {deleted}/{len(messages)} 則\n"
+            f"移除身分組：已移除 {len(removed)}/{len(removable)} 個"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="只有作者、服主與管理員可以用 /解除防詐 處理")
+    log_channel = guild.get_channel(guild_cfg(guild.id).get("antiscam_log", 0)) or messages[-1].channel
+    try:
+        await log_channel.send(embed=embed)
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.command(name="防詐開關", description="開啟或關閉防詐（重複洗版自動處理）")
+@app_commands.describe(啟用="選擇開啟或關閉")
+@admin_only()
+@app_commands.guild_only()
+async def toggle_antiscam(interaction: discord.Interaction, 啟用: bool):
+    guild_cfg(interaction.guild_id)["antiscam"] = 啟用
+    save_config()
+    if not 啟用:
+        await interaction.response.send_message("✅ 防詐已關閉", ephemeral=True)
+        return
+    perms = interaction.guild.me.guild_permissions
+    missing = [
+        name
+        for name, ok in {
+            "管理訊息": perms.manage_messages,
+            "管理身分組": perms.manage_roles,
+            "禁言成員（Timeout Members）": perms.moderate_members,
+        }.items()
+        if not ok
+    ]
+    msg = (
+        f"✅ 防詐已開啟：同一個人在 {SPAM_WINDOW} 秒內發送 {SPAM_THRESHOLD} 次相同訊息，"
+        "就會刪除訊息、移除所有身分組並禁言 5 分鐘。"
+    )
+    if missing:
+        msg += "\n⚠️ 機器人目前缺少這些權限，請到伺服器設定 → 身分組幫機器人開啟：" + "、".join(missing)
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(name="設定防詐通知頻道", description="設定防詐觸發時發送通知的頻道（未設定則發在洗版的頻道）")
+@app_commands.describe(頻道="防詐通知要發送的頻道")
+@admin_only()
+@app_commands.guild_only()
+async def set_antiscam_log(interaction: discord.Interaction, 頻道: discord.TextChannel):
+    guild_cfg(interaction.guild_id)["antiscam_log"] = 頻道.id
+    save_config()
+    await interaction.response.send_message(f"✅ 防詐通知將發送到 {頻道.mention}", ephemeral=True)
+
+
+@bot.tree.command(name="防詐名單", description="查看被防詐處理、尚未解除的成員")
+@admin_only()
+@app_commands.guild_only()
+async def antiscam_list(interaction: discord.Interaction):
+    records = guild_cfg(interaction.guild_id).get("quarantine", {})
+    if not records:
+        await interaction.response.send_message("目前沒有被防詐處理的成員。", ephemeral=True)
+        return
+    lines = [
+        f"・<@{uid}>（<t:{rec['time']}:R>，已移除 {len(rec['roles'])} 個身分組）"
+        for uid, rec in records.items()
+    ]
+    await interaction.response.send_message("🚨 **待處理名單**\n" + "\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="解除防詐", description="解除成員的禁言，並還原被移除的身分組")
+@app_commands.describe(成員="要解除處理的成員")
+@admin_only()
+@app_commands.guild_only()
+async def release_antiscam(interaction: discord.Interaction, 成員: discord.Member):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    records = guild_cfg(guild.id).setdefault("quarantine", {})
+    record = records.get(str(成員.id))
+
+    problems = []
+    try:
+        await 成員.timeout(None, reason=f"由 {interaction.user} 解除防詐")
+    except discord.HTTPException:
+        problems.append("解除禁言失敗（請檢查機器人權限）")
+
+    restored = 0
+    if record:
+        roles = [guild.get_role(rid) for rid in record["roles"]]
+        roles = [r for r in roles if r is not None and r < guild.me.top_role]
+        if roles:
+            try:
+                await 成員.add_roles(*roles, reason=f"由 {interaction.user} 解除防詐")
+                restored = len(roles)
+            except discord.HTTPException:
+                problems.append("還原身分組失敗（請確認機器人的身分組在它們上方）")
+        if not problems:
+            records.pop(str(成員.id), None)
+            save_config()
+
+    msg = f"✅ 已處理 {成員.mention}：解除禁言"
+    msg += f"，還原 {restored} 個身分組" if record else "（沒有找到被移除身分組的紀錄）"
+    if problems:
+        msg += "\n⚠️ " + "；".join(problems)
+    await interaction.followup.send(msg, ephemeral=True)
 
 
 # ---------- 早安 / 晚安 回覆 ----------
@@ -354,6 +559,8 @@ async def handle_greeting(message: discord.Message):
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or message.guild is None:
+        return
+    if guild_cfg(message.guild.id).get("antiscam") and await check_spam(message):
         return
     # 只處理短訊息，避免「我昨天說了晚安」這類長句被誤觸發
     if guild_cfg(message.guild.id).get("greetings", True) and len(message.content) <= 20:
