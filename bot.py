@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import random
@@ -293,6 +294,18 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(
         name="👥 所有人都能用",
         value="`/ping`：檢查機器人是否在線上\n`/help`：顯示這份說明\n`/我的權限`：查看自己的權限狀態",
+        inline=False,
+    )
+    embed.add_field(
+        name="💕 老婆老公系統（所有人）",
+        value=(
+            "`/抽老婆`、`/抽老公`：每天一次，隨機抽一位單身成員\n"
+            "`/強制結婚`：指定單身成員直接結婚（每天一次）\n"
+            "`/離婚`：結束婚姻\n"
+            "`/我的婚姻`：查看結婚證書\n"
+            "`/婚姻排行`：結婚最久的情侶\n"
+            "`/婚姻設定`：設定別人能不能抽到你"
+        ),
         inline=False,
     )
     embed.add_field(
@@ -1003,6 +1016,314 @@ async def delete_user_reply(interaction: discord.Interaction, 編號: int):
     rules.remove(target)
     save_config()
     await interaction.response.send_message(f"✅ 已刪除規則 #{編號}", ephemeral=True)
+
+
+# ---------- 老婆 / 老公系統 ----------
+LOVE_COLOR = discord.Color(0xFF8FB1)
+DRAW_LINES = [
+    "命運的紅線纏在一起了～ 🧵",
+    "月老今天特別有幹勁！🌙",
+    "愛情來得像一陣風 🌸",
+    "這一定是緣分 ✨",
+    "丘比特的箭正中紅心！💘",
+]
+FORCE_LINES = [
+    "掙扎也沒用，婚都結了 😈",
+    "這是霸道的愛，不接受拒絕 💍",
+    "命運已經幫你們蓋好章了 📜",
+]
+
+
+def marriages(guild_id: int) -> list:
+    return guild_cfg(guild_id).setdefault("marriages", [])
+
+
+def find_marriage(guild_id: int, user_id: int):
+    for m in marriages(guild_id):
+        if user_id in (m["husband"], m["wife"]):
+            return m
+    return None
+
+
+def other_half(m: dict, user_id: int) -> int:
+    return m["wife"] if user_id == m["husband"] else m["husband"]
+
+
+def today_str() -> str:
+    return datetime.now(TZ).strftime("%Y-%m-%d")
+
+
+def love_score(a: int, b: int) -> int:
+    """兩人專屬、固定不變的契合度（0~100）"""
+    lo, hi = sorted((a, b))
+    return (lo * 31 + hi * 17) % 101
+
+
+def mention_of(guild: discord.Guild, user_id: int) -> str:
+    member = guild.get_member(user_id)
+    return member.mention if member else f"<@{user_id}>"
+
+
+def couple_embed(guild: discord.Guild, m: dict, title: str, description: str = "") -> discord.Embed:
+    days = (int(time.time()) - m["since"]) // 86400 + 1
+    score = love_score(m["husband"], m["wife"])
+    bar = "💖" * (score // 10) + "🤍" * (10 - score // 10)
+    embed = discord.Embed(title=title, description=description, color=LOVE_COLOR)
+    embed.add_field(name="🤵 老公", value=mention_of(guild, m["husband"]), inline=True)
+    embed.add_field(name="👰 老婆", value=mention_of(guild, m["wife"]), inline=True)
+    embed.add_field(name="💞 契合度", value=f"{bar} **{score}%**", inline=False)
+    embed.add_field(name="📅 結婚紀念日", value=f"<t:{m['since']}:D>（第 {days} 天）", inline=False)
+    wife = guild.get_member(m["wife"])
+    if wife:
+        embed.set_thumbnail(url=wife.display_avatar.url)
+    embed.set_footer(text="💕 祝你們百年好合")
+    return embed
+
+
+def can_be_picked(guild: discord.Guild, member: discord.Member) -> bool:
+    optout = guild_cfg(guild.id).get("marriage_optout", [])
+    return not member.bot and member.id not in optout and find_marriage(guild.id, member.id) is None
+
+
+async def run_draw(interaction: discord.Interaction, drawer_is_husband: bool):
+    guild = interaction.guild
+    user = interaction.user
+    cfg = guild_cfg(guild.id)
+
+    if find_marriage(guild.id, user.id):
+        await interaction.response.send_message("💍 你已經有伴侶囉！想換人的話，先用 `/離婚` 吧～", ephemeral=True)
+        return
+    draws = cfg.setdefault("marriage_draws", {})
+    if draws.get(str(user.id)) == today_str():
+        await interaction.response.send_message("🌙 你今天已經抽過了，明天再來試試手氣吧！", ephemeral=True)
+        return
+    pool = [m for m in guild.members if m.id != user.id and can_be_picked(guild, m)]
+    if not pool:
+        await interaction.response.send_message("🥺 目前沒有可以抽的單身成員，晚點再來看看～", ephemeral=True)
+        return
+
+    target = random.choice(pool)
+    record = {
+        "husband": user.id if drawer_is_husband else target.id,
+        "wife": target.id if drawer_is_husband else user.id,
+        "since": int(time.time()),
+    }
+    draws[str(user.id)] = today_str()
+    marriages(guild.id).append(record)
+    save_config()
+
+    kind = "老婆" if drawer_is_husband else "老公"
+    waiting = discord.Embed(
+        title="🎲 命運之輪轉動中…",
+        description="💫 正在尋找你的另一半……\n\n🌸 🌸 🌸",
+        color=LOVE_COLOR,
+    )
+    await interaction.response.send_message(embed=waiting)
+    await asyncio.sleep(2)
+    embed = couple_embed(
+        guild, record, f"💘 抽到{kind}啦！",
+        f"{random.choice(DRAW_LINES)}\n\n{user.mention} 抽到了 {target.mention} 當{kind}！",
+    )
+    await interaction.edit_original_response(embed=embed)
+    await interaction.followup.send(
+        f"💌 {target.mention}，你被 {user.mention} 抽中結婚啦！不想要的話可以用 `/離婚`。",
+        allowed_mentions=discord.AllowedMentions(users=[target]),
+    )
+
+
+@bot.tree.command(name="抽老婆", description="每天一次，隨機抽一位單身成員當你的老婆 💕")
+@app_commands.guild_only()
+async def draw_wife(interaction: discord.Interaction):
+    await run_draw(interaction, drawer_is_husband=True)
+
+
+@bot.tree.command(name="抽老公", description="每天一次，隨機抽一位單身成員當你的老公 💕")
+@app_commands.guild_only()
+async def draw_husband(interaction: discord.Interaction):
+    await run_draw(interaction, drawer_is_husband=False)
+
+
+@bot.tree.command(name="強制結婚", description="指定一個單身成員，直接結婚（對方不能拒絕，每天限一次）😈")
+@app_commands.describe(對象="要強制結婚的對象", 身分="你在這段婚姻裡的身分")
+@app_commands.choices(
+    身分=[
+        app_commands.Choice(name="我是老公 🤵", value="husband"),
+        app_commands.Choice(name="我是老婆 👰", value="wife"),
+    ]
+)
+@app_commands.guild_only()
+async def force_marry(interaction: discord.Interaction, 對象: discord.Member, 身分: app_commands.Choice[str]):
+    guild = interaction.guild
+    user = interaction.user
+    cfg = guild_cfg(guild.id)
+
+    if 對象.id == user.id:
+        await interaction.response.send_message("🪞 不能跟自己結婚啦～", ephemeral=True)
+        return
+    if 對象.bot:
+        await interaction.response.send_message("🤖 機器人沒有心，不能結婚喔。", ephemeral=True)
+        return
+    if find_marriage(guild.id, user.id):
+        await interaction.response.send_message("💍 你已經有伴侶囉！先 `/離婚` 再說吧～", ephemeral=True)
+        return
+    if find_marriage(guild.id, 對象.id):
+        await interaction.response.send_message(f"💔 {對象.mention} 已經結婚了，不能搶婚喔！", ephemeral=True)
+        return
+    if 對象.id in cfg.get("marriage_optout", []):
+        await interaction.response.send_message(f"🔒 {對象.mention} 關閉了被抽到／被強制結婚。", ephemeral=True)
+        return
+    forced = cfg.setdefault("marriage_force", {})
+    if forced.get(str(user.id)) == today_str():
+        await interaction.response.send_message("🌙 你今天已經強制結過婚了，明天再來吧！", ephemeral=True)
+        return
+
+    is_husband = 身分.value == "husband"
+    record = {
+        "husband": user.id if is_husband else 對象.id,
+        "wife": 對象.id if is_husband else user.id,
+        "since": int(time.time()),
+    }
+    forced[str(user.id)] = today_str()
+    marriages(guild.id).append(record)
+    save_config()
+
+    kind = "老婆" if is_husband else "老公"
+    embed = couple_embed(
+        guild, record, "💍 強制結婚成功！",
+        f"{user.mention} 把 {對象.mention} 娶回家當{kind}了！\n{random.choice(FORCE_LINES)}",
+    )
+    await interaction.response.send_message(
+        content=f"💌 {對象.mention}，你被強制結婚啦！",
+        embed=embed,
+        allowed_mentions=discord.AllowedMentions(users=[對象]),
+    )
+
+
+class DivorceView(discord.ui.View):
+    def __init__(self, user_id: int):
+        super().__init__(timeout=60)
+        self.user_id = user_id
+        self.message = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("❌ 這不是你的按鈕喔～", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="💔 確定離婚", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        self.stop()
+        m = find_marriage(guild.id, self.user_id)
+        if m is None:
+            await interaction.response.edit_message(content="你已經沒有伴侶了～", embed=None, view=None)
+            return
+        ex = other_half(m, self.user_id)
+        marriages(guild.id).remove(m)
+        save_config()
+        embed = discord.Embed(
+            title="💔 離婚成功",
+            description=f"{interaction.user.mention} 與 {mention_of(guild, ex)} 結束了這段婚姻……\n\n願你們都能遇見更好的人 🍃",
+            color=discord.Color(0x9AA5B1),
+        )
+        await interaction.response.edit_message(content=None, embed=embed, view=None)
+
+    @discord.ui.button(label="🌸 我再想想", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        embed = discord.Embed(title="🌸 太好了！", description="你們繼續幸福下去吧～ 💕", color=LOVE_COLOR)
+        await interaction.response.edit_message(content=None, embed=embed, view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(content="⏰ 已逾時，婚姻維持不變～", embed=None, view=None)
+            except discord.HTTPException:
+                pass
+
+
+@bot.tree.command(name="離婚", description="結束你目前的婚姻 💔")
+@app_commands.guild_only()
+async def divorce(interaction: discord.Interaction):
+    guild = interaction.guild
+    m = find_marriage(guild.id, interaction.user.id)
+    if m is None:
+        await interaction.response.send_message("🌱 你目前是單身，沒有婚姻可以離。", ephemeral=True)
+        return
+    ex = other_half(m, interaction.user.id)
+    embed = discord.Embed(
+        title="💔 真的要離婚嗎？",
+        description=f"你和 {mention_of(guild, ex)} 的婚姻已經走過第 **{(int(time.time()) - m['since']) // 86400 + 1}** 天了……",
+        color=discord.Color(0x9AA5B1),
+    )
+    view = DivorceView(interaction.user.id)
+    await interaction.response.send_message(embed=embed, view=view)
+    view.message = await interaction.original_response()
+
+
+@bot.tree.command(name="我的婚姻", description="查看你（或別人）的結婚證書 📜")
+@app_commands.describe(成員="要查看的成員（不填就是自己）")
+@app_commands.guild_only()
+async def my_marriage(interaction: discord.Interaction, 成員: Optional[discord.Member] = None):
+    guild = interaction.guild
+    target = 成員 or interaction.user
+    m = find_marriage(guild.id, target.id)
+    if m is None:
+        embed = discord.Embed(
+            title="🌱 單身中",
+            description=f"{target.mention} 目前沒有伴侶。\n用 `/抽老婆` 或 `/抽老公` 試試手氣吧！",
+            color=discord.Color(0xB5EAD7),
+        )
+        embed.set_thumbnail(url=target.display_avatar.url)
+        await interaction.response.send_message(embed=embed)
+        return
+    await interaction.response.send_message(embed=couple_embed(guild, m, "📜 結婚證書"))
+
+
+@bot.tree.command(name="婚姻排行", description="看看伺服器裡結婚最久的情侶 🏆")
+@app_commands.guild_only()
+async def marriage_ranking(interaction: discord.Interaction):
+    guild = interaction.guild
+    ranked = sorted(marriages(guild.id), key=lambda x: x["since"])[:10]
+    if not ranked:
+        await interaction.response.send_message("目前還沒有任何夫妻，快來當第一對吧！💕", ephemeral=True)
+        return
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for i, m in enumerate(ranked):
+        days = (int(time.time()) - m["since"]) // 86400 + 1
+        mark = medals[i] if i < 3 else f"**{i + 1}.**"
+        lines.append(f"{mark} {mention_of(guild, m['husband'])} 💕 {mention_of(guild, m['wife'])}・第 {days} 天")
+    embed = discord.Embed(title="🏆 恩愛夫妻排行榜", description="\n".join(lines), color=LOVE_COLOR)
+    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="婚姻設定", description="設定別人能不能抽到你或強制跟你結婚")
+@app_commands.describe(允許="選擇「是」代表允許被抽到／被強制結婚，「否」則不會")
+@app_commands.guild_only()
+async def marriage_settings(interaction: discord.Interaction, 允許: bool):
+    optout = guild_cfg(interaction.guild_id).setdefault("marriage_optout", [])
+    if 允許 and interaction.user.id in optout:
+        optout.remove(interaction.user.id)
+    elif not 允許 and interaction.user.id not in optout:
+        optout.append(interaction.user.id)
+    save_config()
+    msg = (
+        "🔓 別人現在可以抽到你，也可以強制跟你結婚囉！"
+        if 允許
+        else "🔒 別人不會再抽到你，也不能強制跟你結婚（已經存在的婚姻不受影響）。"
+    )
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    # 成員離開伺服器時，自動解除他的婚姻，讓另一半恢復單身
+    m = find_marriage(member.guild.id, member.id)
+    if m:
+        marriages(member.guild.id).remove(m)
+        save_config()
 
 
 # ---------- 新成員加入 ----------
