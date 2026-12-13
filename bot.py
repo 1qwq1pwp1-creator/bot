@@ -253,6 +253,30 @@ async def list_admins(interaction: discord.Interaction):
 
 
 # ---------- 一般指令（所有人都能用）----------
+@bot.tree.command(name="我的權限", description="查看你目前在機器人裡的權限狀態（排查用）")
+@app_commands.guild_only()
+async def my_permissions(interaction: discord.Interaction):
+    member = interaction.user
+    cfg = guild_cfg(interaction.guild_id)
+    lines = []
+    if member.id in author_ids:
+        lines.append("✅ 你是機器人作者")
+    if member.guild.owner_id == member.id:
+        lines.append("✅ 你是伺服器擁有者")
+    if member.id in cfg.get("admins", []):
+        lines.append("✅ 你在被授權的管理員名單中")
+    if str(member.id) in cfg.get("quarantine", {}):
+        lines.append("🚨 你正被防詐處理中，管理員權限已暫停，需要作者或服主用 /解除防詐 處理")
+    if not lines:
+        lines.append("ℹ️ 你不是作者、服主，也不在管理員名單中")
+    lines.append("👉 結果：" + ("可以使用管理員指令" if is_admin(member) else "不能使用管理員指令"))
+    if is_owner_level(member):
+        lines.append(f"\n📁 設定檔位置：`{DATA_FILE}`")
+        if not os.path.isabs(DATA_FILE):
+            lines.append("⚠️ 這不是 Volume 路徑，重新部署後管理員名單等設定會消失，請設定 DATA_FILE=/data/config.json 並掛載 Volume。")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
 @bot.tree.command(name="ping", description="檢查機器人是否在線上")
 async def ping(interaction: discord.Interaction):
     latency_ms = round(bot.latency * 1000)
@@ -268,7 +292,7 @@ async def help_command(interaction: discord.Interaction):
     )
     embed.add_field(
         name="👥 所有人都能用",
-        value="`/ping`：檢查機器人是否在線上\n`/help`：顯示這份說明",
+        value="`/ping`：檢查機器人是否在線上\n`/help`：顯示這份說明\n`/我的權限`：查看自己的權限狀態",
         inline=False,
     )
     embed.add_field(
