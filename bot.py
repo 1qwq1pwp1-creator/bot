@@ -20,6 +20,9 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 # 設定檔位置。在 Railway 建議掛載 Volume 並設為 /data/config.json，重啟後設定才不會消失
 DATA_FILE = os.getenv("DATA_FILE", "config.json")
 
+BOT_STARTED = int(time.time())  # 這次啟動的時間
+VERSION = (os.getenv("RAILWAY_GIT_COMMIT_SHA") or "unknown")[:7]  # 目前部署的版本編號
+
 intents = discord.Intents.default()
 intents.members = True  # 偵測成員加入需要
 intents.message_content = True  # 讀取訊息內容（早安晚安回覆需要）
@@ -93,7 +96,11 @@ async def setup_hook():
     except discord.HTTPException as e:
         print(f"⚠️ 無法取得機器人作者資訊：{e}")
     bot.add_dynamic_items(ClaimRoleButton)  # 讓領取身分組的按鈕重啟後依然有效
-    await bot.tree.sync()  # 註冊斜線指令
+    try:
+        synced = await bot.tree.sync()  # 每次啟動都把最新的指令同步到 Discord
+        print(f"✅ 已同步 {len(synced)} 個指令（版本：{VERSION}）")
+    except discord.HTTPException as e:
+        print(f"⚠️ 指令同步失敗：{e}")
 
 
 @bot.tree.error
@@ -258,6 +265,29 @@ async def list_admins(interaction: discord.Interaction):
 
 
 # ---------- 一般指令（所有人都能用）----------
+@bot.tree.command(name="重新整理指令", description="重新同步所有指令到 Discord（更新後新指令沒出現時使用）")
+@app_commands.guild_only()
+async def refresh_commands(interaction: discord.Interaction):
+    if interaction.user.id not in author_ids:
+        await interaction.response.send_message("❌ 只有機器人作者可以使用這個指令。", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        synced = await bot.tree.sync()
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"❌ 同步失敗：{e}", ephemeral=True)
+        return
+    missing = sorted({c.name for c in bot.tree.get_commands()} - {c.name for c in synced})
+    msg = (
+        f"✅ 已重新同步 **{len(synced)}** 個指令\n"
+        f"🔖 目前版本：`{VERSION}`（啟動於 <t:{BOT_STARTED}:R>）"
+    )
+    if missing:
+        msg += "\n⚠️ 這些指令沒有同步成功：" + "、".join(missing)
+    msg += "\n💡 如果 Discord 裡還看不到新指令，請重新整理 Discord（電腦版按 Ctrl+R，手機請完全關閉再重開）。"
+    await interaction.followup.send(msg, ephemeral=True)
+
+
 @bot.tree.command(name="我的權限", description="查看你目前在機器人裡的權限狀態（排查用）")
 @app_commands.guild_only()
 async def my_permissions(interaction: discord.Interaction):
@@ -357,7 +387,7 @@ async def help_command(interaction: discord.Interaction):
     )
     embed.add_field(
         name="👑 授權指令（只有作者與伺服器擁有者）",
-        value="`/新增管理員`：授權成員使用管理員指令\n`/移除管理員`：取消成員的管理員權限",
+        value="`/新增管理員`：授權成員使用管理員指令\n`/移除管理員`：取消成員的管理員權限\n`/重新整理指令`：重新同步指令（只有作者）",
         inline=False,
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
