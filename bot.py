@@ -1,5 +1,9 @@
 import json
 import os
+import random
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
@@ -11,6 +15,7 @@ DATA_FILE = os.getenv("DATA_FILE", "config.json")
 
 intents = discord.Intents.default()
 intents.members = True  # 偵測成員加入需要
+intents.message_content = True  # 讀取訊息內容（早安晚安回覆需要）
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
@@ -162,11 +167,84 @@ async def help_command(interaction: discord.Interaction):
             "`/目前設定`：查看目前的設定\n"
             "`/測試歡迎`：預覽歡迎訊息的樣子\n"
             "`/關閉歡迎訊息`：停止發送歡迎訊息\n"
-            "`/關閉自動身分組`：停止自動發放身分組"
+            "`/關閉自動身分組`：停止自動發放身分組\n"
+            "`/開關早晚安`：開啟或關閉早安晚安自動回覆"
         ),
         inline=False,
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# ---------- 早安 / 晚安 回覆 ----------
+TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Taipei"))  # 判斷早上或晚上用的時區
+GREETING_COOLDOWN = 30  # 同一個人 30 秒內只回覆一次，避免洗版
+last_greeted: dict[int, float] = {}
+
+MORNING_REPLIES = [
+    "早安！今天也要元氣滿滿 ☀️",
+    "早安～記得吃早餐喔 🍞",
+    "早啊！新的一天開始囉 🌞",
+]
+NIGHT_REPLIES = [
+    "晚安，好夢 🌙",
+    "晚安～早點休息喔 😴",
+    "晚安！明天見 ✨",
+]
+# 早上（05:00–11:59）說晚安時的調侃
+TEASE_REPLIES = [
+    "早上睡覺是豬豬嗎 🐷",
+    "現在是早上欸，你是要睡到什麼時候 🐷",
+    "早上就晚安？該不會是昨晚熬夜的豬豬 🐷",
+    "太陽都出來了還晚安，豬豬你是不是時差沒調 🐷",
+]
+
+
+async def handle_greeting(message: discord.Message):
+    text = message.content
+    is_morning = "早安" in text
+    is_night = "晚安" in text
+    if is_morning == is_night:  # 兩個都沒有或兩個都有，就不回
+        return
+
+    now = time.time()
+    if now - last_greeted.get(message.author.id, 0) < GREETING_COOLDOWN:
+        return
+
+    hour = datetime.now(TZ).hour
+    if is_morning:
+        reply = random.choice(MORNING_REPLIES)
+    elif 5 <= hour < 12:
+        reply = random.choice(TEASE_REPLIES)
+    else:
+        reply = random.choice(NIGHT_REPLIES)
+
+    last_greeted[message.author.id] = now
+    try:
+        await message.reply(reply, mention_author=False)
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or message.guild is None:
+        return
+    # 只處理短訊息，避免「我昨天說了晚安」這類長句被誤觸發
+    if guild_cfg(message.guild.id).get("greetings", True) and len(message.content) <= 20:
+        await handle_greeting(message)
+    await bot.process_commands(message)
+
+
+@bot.tree.command(name="開關早晚安", description="開啟或關閉早安晚安自動回覆")
+@app_commands.describe(啟用="選擇開啟或關閉")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def toggle_greetings(interaction: discord.Interaction, 啟用: bool):
+    guild_cfg(interaction.guild_id)["greetings"] = 啟用
+    save_config()
+    await interaction.response.send_message(
+        "✅ 早安晚安回覆已開啟" if 啟用 else "✅ 早安晚安回覆已關閉", ephemeral=True
+    )
 
 
 # ---------- 新成員加入 ----------
