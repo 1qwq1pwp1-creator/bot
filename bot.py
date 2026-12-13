@@ -56,8 +56,13 @@ def is_owner_level(member: discord.Member) -> bool:
 
 
 def is_admin(member: discord.Member) -> bool:
-    """作者、伺服器擁有者，或被授權的管理員"""
-    return is_owner_level(member) or member.id in guild_cfg(member.guild.id).get("admins", [])
+    """作者、伺服器擁有者，或被授權的管理員（被防詐處理中的管理員暫時失去權限，直到被解除）"""
+    if is_owner_level(member):
+        return True
+    cfg = guild_cfg(member.guild.id)
+    if str(member.id) in cfg.get("quarantine", {}):
+        return False
+    return member.id in cfg.get("admins", [])
 
 
 def admin_only():
@@ -305,8 +310,8 @@ def spam_key(message: discord.Message) -> str:
 async def check_spam(message: discord.Message) -> bool:
     """回傳 True 代表已觸發防詐處理"""
     member = message.author
-    if not isinstance(member, discord.Member) or is_admin(member):
-        return False  # 作者、服主、管理員不受限制
+    if not isinstance(member, discord.Member) or is_owner_level(member):
+        return False  # 只有作者和服主不受限制，被授權的管理員一樣會被偵測
 
     key = spam_key(message)
     if not key:
