@@ -345,24 +345,8 @@ async def punish_spammer(member: discord.Member, messages: list[discord.Message]
     me = guild.me
     reason = "防詐：短時間內重複洗版"
 
-    # 1. 禁言
-    timed_out = False
-    try:
-        await member.timeout(TIMEOUT_DURATION, reason=reason)
-        timed_out = True
-    except discord.HTTPException:
-        pass
-
-    # 2. 刪除剛剛洗版的訊息
-    deleted = 0
-    for m in messages:
-        try:
-            await m.delete()
-            deleted += 1
-        except discord.HTTPException:
-            pass
-
-    # 3. 移除所有身分組，並記錄下來方便之後還原
+    # 1. 移除所有身分組，並記錄下來方便之後還原
+    #    （先移除，因為帶有「管理員」權限的身分組會讓 Discord 拒絕禁言）
     removable = [r for r in member.roles if not r.is_default() and not r.managed and r < me.top_role]
     removed: list[discord.Role] = []
     if removable:
@@ -377,6 +361,32 @@ async def punish_spammer(member: discord.Member, messages: list[discord.Message]
     }
     save_config()
 
+    # 2. 禁言
+    timed_out = False
+    timeout_error = ""
+    try:
+        await member.timeout(TIMEOUT_DURATION, reason=reason)
+        timed_out = True
+    except discord.HTTPException as e:
+        fresh = guild.get_member(member.id) or member
+        if not me.guild_permissions.moderate_members:
+            timeout_error = "機器人缺少「禁言成員」權限"
+        elif fresh.guild_permissions.administrator:
+            timeout_error = "對方仍有「管理員」權限（可能來自 @everyone 或機器人無法移除的身分組），Discord 不允許禁言"
+        elif fresh.top_role >= me.top_role:
+            timeout_error = "對方的最高身分組不低於機器人，請把機器人的身分組拖到更上面"
+        else:
+            timeout_error = f"Discord 回應：{e.text or e.status}"
+
+    # 3. 刪除剛剛洗版的訊息
+    deleted = 0
+    for m in messages:
+        try:
+            await m.delete()
+            deleted += 1
+        except discord.HTTPException:
+            pass
+
     # 4. 通知管理員
     embed = discord.Embed(
         title="🚨 防詐已觸發",
@@ -386,7 +396,7 @@ async def punish_spammer(member: discord.Member, messages: list[discord.Message]
     embed.add_field(
         name="處理結果",
         value=(
-            f"禁言：{'✅ 已禁言 5 分鐘' if timed_out else '❌ 失敗（機器人權限不足或身分組位階不夠）'}\n"
+            f"禁言：{'✅ 已禁言 5 分鐘' if timed_out else '❌ 失敗：' + timeout_error}\n"
             f"刪除訊息：已刪除 {deleted}/{len(messages)} 則\n"
             f"移除身分組：已移除 {len(removed)}/{len(removable)} 個"
         ),
@@ -480,6 +490,13 @@ async def release_antiscam(interaction: discord.Interaction, 成員: discord.Mem
                 restored = len(roles)
             except discord.HTTPException:
                 problems.append("還原身分組失敗（請確認機器人的身分組在它們上方）")
+        auto_role = guild.get_role(guild_cfg(guild.id).get("auto_role", 0))
+        if not record["roles"] and auto_role and auto_role < guild.me.top_role and auto_role not in 成員.roles:
+            try:
+                await 成員.add_roles(auto_role, reason=f"由 {interaction.user} 解除防詐")
+                restored += 1
+            except discord.HTTPException:
+                problems.append("給予自動身分組失敗")
         if not problems:
             records.pop(str(成員.id), None)
             save_config()
@@ -659,6 +676,14 @@ def build_welcome_embed(member: discord.Member) -> discord.Embed:
 @bot.event
 async def on_member_join(member: discord.Member):
     cfg = guild_cfg(member.guild.id)
+
+    # 被防詐處理中的人重新加入：不給自動身分組，並再次禁言
+    if str(member.id) in cfg.get("quarantine", {}):
+        try:
+            await member.timeout(TIMEOUT_DURATION, reason="防詐：處理中的成員重新加入")
+        except discord.HTTPException:
+            pass
+        return
 
     # 自動給身分組
     role = member.guild.get_role(cfg.get("auto_role", 0))
