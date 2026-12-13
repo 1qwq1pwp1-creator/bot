@@ -1447,7 +1447,80 @@ GIF_EFFECTS = {
         "{name} 的腦袋：什麼都沒有，只有晃來晃去",
         "{name} 假裝有在認真開會",
     ]),
+    "launch": ("🚀 被打飛", (205, 225, 255), [
+        "{name} 說錯話，被一拳打飛到外太空 🚀",
+        "{name} 惹毛了全世界，已飛離地球",
+        "{name}：我還會回來的……（飛走）",
+        "{name} 被「再說一次」的氣勢轟飛",
+    ]),
+    "squash": ("🫓 被壓扁", (235, 235, 245), [
+        "{name} 被週一的重量壓扁 🫓",
+        "{name} 被作業和報告一起壓成薄片",
+        "{name} 被錢包的重量壓得喘不過氣",
+        "{name} 被「明天要早起」壓垮了",
+    ]),
+    "dizzy": ("😵 暈眩", (255, 250, 220), [
+        "{name} 看到成績單當場暈眩 😵",
+        "{name} 被自己的笑話尬到暈",
+        "{name} 坐完雲霄飛車的腦袋",
+        "{name} 起床後的腦袋：還在轉",
+    ]),
+    "shock": ("⚡ 觸電", (230, 230, 255), [
+        "{name} 摸到插座的瞬間 ⚡",
+        "{name} 看到電費帳單當場觸電",
+        "{name} 被好笑的梗電到",
+        "{name} 被突然傳來的訊息嚇到觸電",
+    ]),
+    "balloon": ("🎈 膨脹爆炸", (255, 245, 225), [
+        "{name} 吹牛吹到爆炸 🎈",
+        "{name} 的自信膨脹到極限，砰！",
+        "{name} 吃太飽，肚子要爆了",
+        "{name} 被稱讚到飄飄然，然後……砰",
+    ]),
+    "jail": ("🚓 被抓去關", (255, 130, 130), [
+        "{name} 因為太可愛被警察逮捕 🚓",
+        "{name} 偷吃別人的炸雞被抓",
+        "{name} 被控「未經允許過度帥氣」",
+        "{name} 熬夜不睡覺，被警察抓去關",
+    ]),
+    "jelly": ("🍮 果凍抖", (255, 240, 215), [
+        "{name} 假日在床上的狀態：果凍 🍮",
+        "{name} 吃完大餐後的肚子",
+        "{name} 被戳了一下，Q 彈 Q 彈",
+        "{name} 聽到好笑的笑話整個人在抖",
+    ]),
+    "flip": ("🪙 翻臉", (240, 250, 235), [
+        "{name} 翻臉比翻書還快 🪙",
+        "{name} 聽到「我請客」跟「各付各的」的表情",
+        "{name} 上班前後的表情差異",
+        "{name} 看到帳單前後的臉",
+    ]),
+    "ghost": ("👻 靈魂出竅", (45, 35, 70), [
+        "{name} 想到明天要上班，靈魂出竅 👻",
+        "{name} 熬夜後的靈魂",
+        "{name} 假日過完，靈魂還沒回來",
+        "{name} 看到還沒寫的報告",
+    ]),
+    "cool": ("😎 裝酷", (228, 236, 248), [
+        "{name}：Deal with it 😎",
+        "{name} 自以為很帥的瞬間",
+        "{name} 戴上墨鏡假裝沒看到訊息",
+        "{name} 酷到不用回訊息",
+    ]),
 }
+
+
+def lerp(a: float, b: float, q: float) -> float:
+    return a + (b - a) * q
+
+
+def star_points(cx: float, cy: float, r: float, spikes: int = 5, inner: float = 0.5) -> list:
+    pts = []
+    for k in range(spikes * 2):
+        rad = r if k % 2 == 0 else r * inner
+        ang = -math.pi / 2 + k * math.pi / spikes
+        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    return pts
 
 
 def circle_face(img: Image.Image, size: int) -> Image.Image:
@@ -1466,6 +1539,12 @@ def tint(face: Image.Image, color: tuple, amount: float) -> Image.Image:
     return mixed
 
 
+def fade(face: Image.Image, alpha: float) -> Image.Image:
+    out = face.copy()
+    out.putalpha(face.getchannel("A").point(lambda v: int(v * alpha)))
+    return out
+
+
 def hue_shift(face: Image.Image, shift: int) -> Image.Image:
     r, g, b, a = face.split()
     h, s, v = Image.merge("RGB", (r, g, b)).convert("HSV").split()
@@ -1478,40 +1557,180 @@ def hue_shift(face: Image.Image, shift: int) -> Image.Image:
 def make_frame(face: Image.Image, effect: str, i: int) -> Image.Image:
     t = i / GIF_FRAMES
     size = GIF_SIZE
-    canvas = Image.new("RGBA", (size, size), GIF_EFFECTS[effect][1] + (255,))
+    LANCZOS = Image.Resampling.LANCZOS
+    BICUBIC = Image.Resampling.BICUBIC
+    bg = GIF_EFFECTS[effect][1]
+    if effect == "jail":  # 警車燈：每 6 格（約 0.36 秒）才換色，避免閃太快
+        bg = (255, 130, 130) if (i // 6) % 2 == 0 else (130, 160, 255)
+    canvas = Image.new("RGBA", (size, size), bg + (255,))
+    draw = ImageDraw.Draw(canvas)
     cx = cy = size // 2
     f = face
-    y = None  # 彈跳效果會自己指定高度
+    y = None          # 有些效果會自己指定高度
+    overlay = None    # 貼完頭像後還要再畫的東西（墨鏡、星星、閃電…）
 
     if effect == "spin":
-        f = face.rotate(-360 * t, resample=Image.Resampling.BICUBIC)
+        f = face.rotate(-360 * t, resample=BICUBIC)
+
     elif effect == "shake":
         rng = random.Random(i)
         f = tint(face, (255, 60, 60), 0.35)
         cx += rng.randint(-14, 14)
         cy += rng.randint(-14, 14)
+
     elif effect == "bounce":
         h = abs(math.sin(2 * math.pi * t))
-        f = face.resize((GIF_FACE, int(GIF_FACE * (0.85 + 0.15 * h))), Image.Resampling.LANCZOS)
-        bottom = size - 22 - int(40 * h)
-        y = bottom - f.height
+        f = face.resize((GIF_FACE, int(GIF_FACE * (0.85 + 0.15 * h))), LANCZOS)
+        y = size - 22 - int(40 * h) - f.height
         shadow_w = int(GIF_FACE * (0.9 - 0.4 * h))
-        ImageDraw.Draw(canvas).ellipse(
-            (cx - shadow_w // 2, size - 26, cx + shadow_w // 2, size - 10), fill=(200, 190, 205, 255)
-        )
+        draw.ellipse((cx - shadow_w // 2, size - 26, cx + shadow_w // 2, size - 10), fill=(200, 190, 205, 255))
+
     elif effect == "pulse":
         beat = abs(math.sin(2 * math.pi * t))
         side = int(GIF_FACE * (1 + 0.15 * beat))
-        f = tint(face, (255, 105, 160), 0.3 * beat).resize((side, side), Image.Resampling.LANCZOS)
+        f = tint(face, (255, 105, 160), 0.3 * beat).resize((side, side), LANCZOS)
+
     elif effect == "rainbow":
         f = hue_shift(face, int(256 * t))
-    elif effect == "wobble":
-        f = face.rotate(18 * math.sin(2 * math.pi * t), resample=Image.Resampling.BICUBIC)
 
-    x = cx - f.width // 2
-    if y is None:
-        y = cy - f.height // 2
-    canvas.paste(f, (x, y), f)
+    elif effect == "wobble":
+        f = face.rotate(18 * math.sin(2 * math.pi * t), resample=BICUBIC)
+
+    elif effect == "launch":
+        star_rng = random.Random(7)
+        for _ in range(8):
+            sx, sy = star_rng.randint(10, size - 10), star_rng.randint(10, size - 10)
+            draw.ellipse((sx - 2, sy - 2, sx + 2, sy + 2), fill=(255, 255, 255, 255))
+        if t < 0.15:
+            cx += random.Random(i).randint(-4, 4)
+        elif t < 0.8:
+            q = (t - 0.15) / 0.65
+            cx = int(size // 2 + q * 170)
+            cy = int(size // 2 - q * 170)
+            side = max(8, int(GIF_FACE * (1 - 0.75 * q)))
+            f = face.rotate(-720 * q, resample=BICUBIC).resize((side, side), LANCZOS)
+        else:
+            f = None
+            q = (t - 0.8) / 0.2
+            draw.polygon(star_points(size - 30, 30, 10 + 22 * q, 5, 0.45), fill=(255, 235, 80), outline=(255, 170, 0))
+
+    elif effect == "squash":
+        ground = size - 24
+        wb = None  # 重物底部的高度
+        sy = 1.0
+        if t < 0.3:
+            q = t / 0.3
+            wb = lerp(-10, ground - GIF_FACE, q * q)
+        elif t < 0.6:
+            sy = 0.3
+            wb = ground - GIF_FACE * sy
+        elif t < 0.85:
+            q = (t - 0.6) / 0.25
+            sy = lerp(0.3, 1.0, q)
+            wb = lerp(ground - GIF_FACE * 0.3, -10, q)
+        w, h = int(GIF_FACE * (1 + (1 - sy) * 0.45)), max(8, int(GIF_FACE * sy))
+        f = face.resize((w, h), LANCZOS)
+        y = ground - h
+
+        def overlay():
+            if wb is not None:
+                draw.ellipse((cx - 14, wb - 72, cx + 14, wb - 44), outline=(50, 55, 70), width=4)
+                draw.rectangle((cx - 65, wb - 50, cx + 65, wb), fill=(105, 110, 125), outline=(50, 55, 70), width=3)
+                draw.rectangle((cx - 55, wb - 42, cx + 55, wb - 36), fill=(150, 155, 170))
+
+    elif effect == "dizzy":
+        f = face.rotate(10 * math.sin(2 * math.pi * t), resample=BICUBIC)
+
+        def overlay():
+            for k in range(3):
+                a = 2 * math.pi * (t + k / 3)
+                draw.polygon(
+                    star_points(cx + 75 * math.cos(a), cy - 92 + 14 * math.sin(a), 13, 5, 0.45),
+                    fill=(255, 220, 40), outline=(230, 150, 0),
+                )
+
+    elif effect == "shock":
+        rng = random.Random(i)
+        flash = i % 12 in (0, 1)  # 每圈只閃兩次，避免閃太快
+        f = tint(face, (255, 255, 255), 0.65) if flash else tint(face, (255, 235, 90), 0.25)
+        cx += rng.randint(-8, 8)
+        cy += rng.randint(-8, 8)
+
+        def overlay():
+            for start in (rng.randint(18, 50), rng.randint(206, 238)):
+                x = start
+                pts = [(x, 0)]
+                for yy in range(40, size + 1, 40):
+                    x += rng.randint(-24, 24)
+                    pts.append((x, yy))
+                draw.line(pts, fill=(255, 230, 0), width=5, joint="curve")
+
+    elif effect == "balloon":
+        rng = random.Random(i)
+        if t < 0.55:
+            q = t / 0.55
+            side = int(GIF_FACE * (1 + 0.35 * q))
+            f = tint(face, (255, 70, 70), 0.3 * q).resize((side, side), LANCZOS)
+            jitter = int(1 + 3 * q)
+            cx += rng.randint(-jitter, jitter)
+            cy += rng.randint(-jitter, jitter)
+        elif t < 0.7:
+            q = (t - 0.55) / 0.15
+            f = None
+            r = lerp(30, 125, q)
+            draw.polygon(star_points(cx, cy, r, 12, 0.55), fill=(255, 140, 0))
+            draw.polygon(star_points(cx, cy, r * 0.65, 12, 0.55), fill=(255, 230, 60))
+        else:
+            q = (t - 0.7) / 0.3
+            f = tint(face, (50, 50, 50), 0.5).rotate(8 * math.sin(4 * math.pi * q), resample=BICUBIC)
+
+    elif effect == "jail":
+        f = face.rotate(4 * math.sin(2 * math.pi * t), resample=BICUBIC)
+
+        def overlay():
+            for k in range(6):
+                x = 24 + k * 41
+                draw.rectangle((x, 0, x + 12, size), fill=(60, 62, 72))
+                draw.rectangle((x + 2, 0, x + 4, size), fill=(120, 124, 138))
+
+    elif effect == "jelly":
+        s = math.sin(4 * math.pi * t)
+        f = face.resize((int(GIF_FACE * (1 + 0.2 * s)), int(GIF_FACE * (1 - 0.2 * s))), LANCZOS)
+        y = cy + GIF_FACE // 2 - f.height
+
+    elif effect == "flip":
+        c = math.cos(2 * math.pi * t)
+        side = face if c >= 0 else tint(ImageOps.mirror(face), (255, 90, 90), 0.35)
+        f = side.resize((max(4, int(GIF_FACE * abs(c))), GIF_FACE), LANCZOS)
+
+    elif effect == "ghost":
+        pulse = 0.5 + 0.5 * math.sin(2 * math.pi * t)
+        f = fade(tint(face, (200, 220, 255), 0.4), 0.4 + 0.45 * pulse)
+        cy += int(18 * math.sin(2 * math.pi * t)) - 10
+
+    elif effect == "cool":
+        p = min(1.0, t / 0.4)
+        gy = lerp(-40, cy - 14, 1 - (1 - p) ** 3)
+
+        def overlay():
+            dark, glint = (20, 20, 28), (120, 130, 150)
+            draw.rounded_rectangle((cx - 74, gy - 17, cx - 6, gy + 23), radius=10, fill=dark)
+            draw.rounded_rectangle((cx + 6, gy - 17, cx + 74, gy + 23), radius=10, fill=dark)
+            draw.rectangle((cx - 8, gy - 8, cx + 8, gy - 1), fill=dark)
+            draw.line((cx - 74, gy - 8, cx - 88, gy - 12), fill=dark, width=5)
+            draw.line((cx + 74, gy - 8, cx + 88, gy - 12), fill=dark, width=5)
+            draw.line((cx - 60, gy - 8, cx - 44, gy + 8), fill=glint, width=3)
+            draw.line((cx + 20, gy - 8, cx + 36, gy + 8), fill=glint, width=3)
+            if 0.45 < t < 0.6:
+                draw.polygon(star_points(cx - 52, gy - 10, 12, 4, 0.3), fill=(255, 255, 255))
+
+    if f is not None:
+        x = cx - f.width // 2
+        if y is None:
+            y = cy - f.height // 2
+        canvas.paste(f, (x, y), f)
+    if overlay:
+        overlay()
     return canvas.convert("RGB")
 
 
@@ -1528,7 +1747,7 @@ def build_gif(avatar_bytes: bytes, effect: str) -> BytesIO:
     return buf
 
 
-@bot.tree.command(name="頭像gif", description="把頭像做成搞笑的 GIF 動圖 🤪")
+@bot.tree.command(name="頭像gif", description="把頭像做成搞笑、惡作劇的 GIF 動圖 🤪")
 @app_commands.describe(
     效果="選擇搞笑主題",
     成員="要處理誰的頭像（不填就是你自己）",
