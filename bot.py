@@ -324,7 +324,8 @@ async def help_command(interaction: discord.Interaction):
             "`/防詐名單`、`/解除防詐`：查看並處理被防詐處理的成員\n"
             "`/建立領取按鈕`：建立讓成員點按鈕領取身分組的訊息\n"
             "`/語音偵測開關`、`/設定語音通知頻道`：語音進出通知與反覆進出禁言\n"
-            "`/新增人員回覆`、`/人員回覆列表`、`/刪除人員回覆`：指定成員發言時自動回覆"
+            "`/新增人員回覆`、`/人員回覆列表`、`/刪除人員回覆`：指定成員發言時自動回覆\n"
+            "`/設定婚姻身分組`：限制只有某身分組能參加老婆老公系統"
         ),
         inline=False,
     )
@@ -1080,9 +1081,29 @@ def couple_embed(guild: discord.Guild, m: dict, title: str, description: str = "
     return embed
 
 
+def marriage_role(guild: discord.Guild):
+    """設定的參加身分組；沒設定或身分組已被刪除就回傳 None（代表不限制）"""
+    return guild.get_role(guild_cfg(guild.id).get("marriage_role", 0))
+
+
+def has_marriage_access(guild: discord.Guild, member: discord.Member) -> bool:
+    role = marriage_role(guild)
+    return role is None or role in member.roles
+
+
+def no_access_text(guild: discord.Guild) -> str:
+    role = marriage_role(guild)
+    return f"🔒 需要擁有 {role.mention} 身分組才能參加老婆老公系統喔！" if role else "🔒 你沒有參加資格。"
+
+
 def can_be_picked(guild: discord.Guild, member: discord.Member) -> bool:
     optout = guild_cfg(guild.id).get("marriage_optout", [])
-    return not member.bot and member.id not in optout and find_marriage(guild.id, member.id) is None
+    return (
+        not member.bot
+        and member.id not in optout
+        and find_marriage(guild.id, member.id) is None
+        and has_marriage_access(guild, member)
+    )
 
 
 async def run_draw(interaction: discord.Interaction, drawer_is_husband: bool):
@@ -1090,6 +1111,9 @@ async def run_draw(interaction: discord.Interaction, drawer_is_husband: bool):
     user = interaction.user
     cfg = guild_cfg(guild.id)
 
+    if not has_marriage_access(guild, user):
+        await interaction.response.send_message(no_access_text(guild), ephemeral=True)
+        return
     if find_marriage(guild.id, user.id):
         await interaction.response.send_message("💍 你已經有伴侶囉！想換人的話，先用 `/離婚` 吧～", ephemeral=True)
         return
@@ -1157,6 +1181,9 @@ async def force_marry(interaction: discord.Interaction, 對象: discord.Member, 
     user = interaction.user
     cfg = guild_cfg(guild.id)
 
+    if not has_marriage_access(guild, user):
+        await interaction.response.send_message(no_access_text(guild), ephemeral=True)
+        return
     if 對象.id == user.id:
         await interaction.response.send_message("🪞 不能跟自己結婚啦～", ephemeral=True)
         return
@@ -1165,6 +1192,9 @@ async def force_marry(interaction: discord.Interaction, 對象: discord.Member, 
         return
     if find_marriage(guild.id, user.id):
         await interaction.response.send_message("💍 你已經有伴侶囉！先 `/離婚` 再說吧～", ephemeral=True)
+        return
+    if not has_marriage_access(guild, 對象):
+        await interaction.response.send_message(f"🔒 {對象.mention} 沒有參加資格，不能跟他結婚喔。", ephemeral=True)
         return
     if find_marriage(guild.id, 對象.id):
         await interaction.response.send_message(f"💔 {對象.mention} 已經結婚了，不能搶婚喔！", ephemeral=True)
@@ -1315,6 +1345,25 @@ async def marriage_settings(interaction: discord.Interaction, 允許: bool):
         else "🔒 別人不會再抽到你，也不能強制跟你結婚（已經存在的婚姻不受影響）。"
     )
     await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(name="設定婚姻身分組", description="設定擁有哪個身分組的人才能參加老婆老公系統（不選則取消限制）")
+@app_commands.describe(身分組="參加者需要擁有的身分組；不填則所有人都能參加")
+@admin_only()
+@app_commands.guild_only()
+async def set_marriage_role(interaction: discord.Interaction, 身分組: Optional[discord.Role] = None):
+    cfg = guild_cfg(interaction.guild_id)
+    if 身分組 is None or 身分組.is_default():
+        cfg.pop("marriage_role", None)
+        save_config()
+        await interaction.response.send_message("✅ 已取消限制，所有人都能參加老婆老公系統。", ephemeral=True)
+        return
+    cfg["marriage_role"] = 身分組.id
+    save_config()
+    await interaction.response.send_message(
+        f"✅ 現在只有擁有 {身分組.mention} 的成員，才能抽老婆／老公、被抽到或被強制結婚。\n（已經存在的婚姻不受影響）",
+        ephemeral=True,
+    )
 
 
 @bot.event
