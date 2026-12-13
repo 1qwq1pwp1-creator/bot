@@ -310,7 +310,8 @@ async def help_command(interaction: discord.Interaction):
             "`/防詐開關`、`/設定防詐通知頻道`：設定防詐\n"
             "`/防詐名單`、`/解除防詐`：查看並處理被防詐處理的成員\n"
             "`/建立領取按鈕`：建立讓成員點按鈕領取身分組的訊息\n"
-            "`/語音偵測開關`、`/設定語音通知頻道`：語音進出通知與反覆進出禁言"
+            "`/語音偵測開關`、`/設定語音通知頻道`：語音進出通知與反覆進出禁言\n"
+            "`/新增人員回覆`、`/人員回覆列表`、`/刪除人員回覆`：指定成員發言時自動回覆"
         ),
         inline=False,
     )
@@ -630,6 +631,7 @@ async def on_message(message: discord.Message):
         return
     if guild_cfg(message.guild.id).get("antiscam") and await check_spam(message):
         return
+    await handle_user_replies(message)
     # 只處理短訊息，避免「我昨天說了晚安」這類長句被誤觸發
     if guild_cfg(message.guild.id).get("greetings", True) and len(message.content) <= 20:
         await handle_greeting(message)
@@ -904,6 +906,103 @@ async def set_voice_log(interaction: discord.Interaction, 頻道: Union[discord.
     guild_cfg(interaction.guild_id)["voice_log"] = 頻道.id
     save_config()
     await interaction.response.send_message(f"✅ 語音進出通知將發送到 {頻道.mention}", ephemeral=True)
+
+
+# ---------- 指定成員回覆 ----------
+MAX_USER_RULES = 20          # 每個伺服器最多幾條規則
+MAX_USER_REPLY_LENGTH = 200  # 回覆內容最多幾個字
+USER_REPLY_COOLDOWN = 10     # 同一條規則幾秒內只回覆一次，避免洗版
+rule_last_fired: dict[tuple[int, int], float] = {}
+
+
+async def handle_user_replies(message: discord.Message):
+    rules = guild_cfg(message.guild.id).get("user_replies", [])
+    if not rules:
+        return
+    text = message.content.lower()
+    now = time.time()
+    for rule in rules:
+        if rule["user"] != message.author.id:
+            continue
+        keyword = rule.get("keyword", "")
+        if keyword and keyword.lower() not in text:
+            continue
+        fire_key = (message.guild.id, rule["id"])
+        if now - rule_last_fired.get(fire_key, 0) < USER_REPLY_COOLDOWN:
+            continue
+        rule_last_fired[fire_key] = now
+        try:
+            await message.reply(
+                rule["reply"], mention_author=False, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException:
+            pass
+        return  # 一則訊息最多回覆一次
+
+
+@bot.tree.command(name="新增人員回覆", description="指定一個人，他發言時機器人自動回覆你設定的內容")
+@app_commands.describe(
+    成員="要偵測的人",
+    回覆內容="機器人要回覆的內容",
+    關鍵字="（選填）訊息裡包含這個字才回覆；不填則他每次發言都回覆",
+)
+@admin_only()
+@app_commands.guild_only()
+async def add_user_reply(
+    interaction: discord.Interaction,
+    成員: discord.Member,
+    回覆內容: str,
+    關鍵字: Optional[str] = None,
+):
+    回覆內容 = 回覆內容.strip()
+    關鍵字 = (關鍵字 or "").strip()
+    if 成員.bot:
+        await interaction.response.send_message("❌ 不能指定機器人。", ephemeral=True)
+        return
+    if not 回覆內容 or len(回覆內容) > MAX_USER_REPLY_LENGTH:
+        await interaction.response.send_message(f"❌ 回覆內容不能是空的，且最多 {MAX_USER_REPLY_LENGTH} 個字。", ephemeral=True)
+        return
+    rules = guild_cfg(interaction.guild_id).setdefault("user_replies", [])
+    if len(rules) >= MAX_USER_RULES:
+        await interaction.response.send_message(f"❌ 最多只能有 {MAX_USER_RULES} 條規則，請先刪除一些。", ephemeral=True)
+        return
+    rule_id = max((r["id"] for r in rules), default=0) + 1
+    rules.append({"id": rule_id, "user": 成員.id, "keyword": 關鍵字, "reply": 回覆內容})
+    save_config()
+    cond = f"訊息包含「{關鍵字}」時" if 關鍵字 else "每次發言時"
+    await interaction.response.send_message(
+        f"✅ 已新增規則 #{rule_id}：{成員.mention} {cond}，機器人會回覆：{回覆內容}", ephemeral=True
+    )
+
+
+@bot.tree.command(name="人員回覆列表", description="查看所有指定成員的自動回覆規則")
+@admin_only()
+@app_commands.guild_only()
+async def list_user_replies(interaction: discord.Interaction):
+    rules = guild_cfg(interaction.guild_id).get("user_replies", [])
+    if not rules:
+        await interaction.response.send_message("目前沒有任何規則。", ephemeral=True)
+        return
+    lines = [
+        f"**#{r['id']}** <@{r['user']}>・{'關鍵字：' + r['keyword'] if r.get('keyword') else '每次發言'}・回覆：{r['reply']}"
+        for r in rules
+    ]
+    await interaction.response.send_message("📋 **指定成員回覆規則**\n" + "\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="刪除人員回覆", description="刪除一條指定成員的自動回覆規則")
+@app_commands.describe(編號="用 /人員回覆列表 看到的規則編號")
+@admin_only()
+@app_commands.guild_only()
+async def delete_user_reply(interaction: discord.Interaction, 編號: int):
+    rules = guild_cfg(interaction.guild_id).get("user_replies", [])
+    target = next((r for r in rules if r["id"] == 編號), None)
+    if target is None:
+        await interaction.response.send_message(f"❌ 找不到規則 #{編號}。", ephemeral=True)
+        return
+    rules.remove(target)
+    save_config()
+    await interaction.response.send_message(f"✅ 已刪除規則 #{編號}", ephemeral=True)
 
 
 # ---------- 新成員加入 ----------
