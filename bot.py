@@ -1,12 +1,16 @@
 import asyncio
 import json
+import math
 import os
 import random
 import time
 from collections import deque
 from datetime import datetime, timedelta
+from io import BytesIO
 from typing import Optional, Union
 from zoneinfo import ZoneInfo
+
+from PIL import Image, ImageDraw, ImageOps
 
 import discord
 from discord import app_commands
@@ -278,6 +282,28 @@ async def my_permissions(interaction: discord.Interaction):
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
+@bot.tree.command(name="作者", description="查看機器人的作者")
+async def author_command(interaction: discord.Interaction):
+    if not author_ids:
+        await interaction.response.send_message("😵 暫時查不到作者資訊，請稍後再試。", ephemeral=True)
+        return
+    await interaction.response.defer()
+    embed = discord.Embed(title="👑 偉大的創作者", color=LOVE_COLOR)
+    lines = []
+    for index, uid in enumerate(sorted(author_ids)):
+        try:
+            user = await bot.fetch_user(uid)
+        except discord.HTTPException:
+            user = None
+        if user and index == 0:
+            embed.set_thumbnail(url=user.display_avatar.url)
+        who = f"{user.mention}（{user.name}）" if user else f"<@{uid}>"
+        lines.append(f"{who}\nDiscord ID：`{uid}`")
+    embed.description = "\n\n".join(lines)
+    embed.set_footer(text="✨ 感謝創作者的付出")
+    await interaction.followup.send(embed=embed)
+
+
 @bot.tree.command(name="ping", description="檢查機器人是否在線上")
 async def ping(interaction: discord.Interaction):
     latency_ms = round(bot.latency * 1000)
@@ -293,7 +319,7 @@ async def help_command(interaction: discord.Interaction):
     )
     embed.add_field(
         name="👥 所有人都能用",
-        value="`/ping`：檢查機器人是否在線上\n`/help`：顯示這份說明\n`/我的權限`：查看自己的權限狀態",
+        value="`/ping`：檢查機器人是否在線上\n`/help`：顯示這份說明\n`/我的權限`：查看自己的權限狀態\n`/頭像gif`：把頭像做成搞笑 GIF 動圖\n`/作者`：查看機器人的作者",
         inline=False,
     )
     embed.add_field(
@@ -1373,6 +1399,171 @@ async def on_member_remove(member: discord.Member):
     if m:
         marriages(member.guild.id).remove(m)
         save_config()
+
+
+# ---------- 頭像 GIF ----------
+GIF_SIZE = 256        # 動圖尺寸（像素）
+GIF_FACE = 180        # 頭像本體大小
+GIF_FRAMES = 24       # 影格數
+GIF_FRAME_MS = 60     # 每格毫秒
+GIF_COOLDOWN = 5      # 同一個人幾秒內只能做一張，避免佔用太多運算
+gif_last_used: dict[int, float] = {}
+
+# 效果代號: (顯示名稱, 背景色, [搞笑標題，{name} 會換成對方的名字])
+GIF_EFFECTS = {
+    "spin": ("🌀 轉到暈", (255, 240, 245), [
+        "{name} 已經轉暈了，請勿打擾 🌀",
+        "{name} 正被地球自轉甩出去",
+        "{name} 聽到「這題很簡單」時的腦袋",
+        "{name} 假日的作息：轉圈圈",
+    ]),
+    "shake": ("😡 憤怒抖動", (255, 230, 230), [
+        "{name} 發現訊息被已讀不回",
+        "{name} 的怒氣值已經爆表 💢",
+        "{name} 看到有人劇透的瞬間",
+        "{name} 發現最後一塊炸雞被吃掉了",
+    ]),
+    "bounce": ("🏀 彈跳", (225, 245, 255), [
+        "{name} 聽到放假的反應",
+        "{name} 領到薪水的心情",
+        "{name} 看到外送終於到了",
+        "{name} 準備下班的腳步",
+    ]),
+    "pulse": ("💓 心跳", (255, 228, 240), [
+        "{name} 看到喜歡的人上線 💓",
+        "{name} 的心臟：噗通噗通噗通",
+        "{name} 偷看暗戀對象時的心情",
+        "{name} 看到限定商品補貨了",
+    ]),
+    "rainbow": ("🌈 彩虹", (245, 240, 255), [
+        "{name} 中了發票的瞬間 🌈",
+        "{name} 被彩虹閃瞎了眼睛",
+        "{name} 開了濾鏡自拍的樣子",
+        "{name} 的人生：五顏六色",
+    ]),
+    "wobble": ("🤪 搖頭晃腦", (240, 255, 235), [
+        "{name} 在聽老師講課的樣子",
+        "{name} 聽到好歌忍不住搖頭",
+        "{name} 的腦袋：什麼都沒有，只有晃來晃去",
+        "{name} 假裝有在認真開會",
+    ]),
+}
+
+
+def circle_face(img: Image.Image, size: int) -> Image.Image:
+    """把頭像裁成圓形"""
+    face = ImageOps.fit(img.convert("RGBA"), (size, size), Image.Resampling.LANCZOS)
+    big = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(big).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    face.putalpha(big.resize((size, size), Image.Resampling.LANCZOS))
+    return face
+
+
+def tint(face: Image.Image, color: tuple, amount: float) -> Image.Image:
+    r, g, b, a = face.split()
+    mixed = Image.blend(Image.merge("RGB", (r, g, b)), Image.new("RGB", face.size, color), amount)
+    mixed.putalpha(a)
+    return mixed
+
+
+def hue_shift(face: Image.Image, shift: int) -> Image.Image:
+    r, g, b, a = face.split()
+    h, s, v = Image.merge("RGB", (r, g, b)).convert("HSV").split()
+    h = h.point(lambda x: (x + shift) % 256)
+    out = Image.merge("HSV", (h, s, v)).convert("RGB")
+    out.putalpha(a)
+    return out
+
+
+def make_frame(face: Image.Image, effect: str, i: int) -> Image.Image:
+    t = i / GIF_FRAMES
+    size = GIF_SIZE
+    canvas = Image.new("RGBA", (size, size), GIF_EFFECTS[effect][1] + (255,))
+    cx = cy = size // 2
+    f = face
+    y = None  # 彈跳效果會自己指定高度
+
+    if effect == "spin":
+        f = face.rotate(-360 * t, resample=Image.Resampling.BICUBIC)
+    elif effect == "shake":
+        rng = random.Random(i)
+        f = tint(face, (255, 60, 60), 0.35)
+        cx += rng.randint(-14, 14)
+        cy += rng.randint(-14, 14)
+    elif effect == "bounce":
+        h = abs(math.sin(2 * math.pi * t))
+        f = face.resize((GIF_FACE, int(GIF_FACE * (0.85 + 0.15 * h))), Image.Resampling.LANCZOS)
+        bottom = size - 22 - int(40 * h)
+        y = bottom - f.height
+        shadow_w = int(GIF_FACE * (0.9 - 0.4 * h))
+        ImageDraw.Draw(canvas).ellipse(
+            (cx - shadow_w // 2, size - 26, cx + shadow_w // 2, size - 10), fill=(200, 190, 205, 255)
+        )
+    elif effect == "pulse":
+        beat = abs(math.sin(2 * math.pi * t))
+        side = int(GIF_FACE * (1 + 0.15 * beat))
+        f = tint(face, (255, 105, 160), 0.3 * beat).resize((side, side), Image.Resampling.LANCZOS)
+    elif effect == "rainbow":
+        f = hue_shift(face, int(256 * t))
+    elif effect == "wobble":
+        f = face.rotate(18 * math.sin(2 * math.pi * t), resample=Image.Resampling.BICUBIC)
+
+    x = cx - f.width // 2
+    if y is None:
+        y = cy - f.height // 2
+    canvas.paste(f, (x, y), f)
+    return canvas.convert("RGB")
+
+
+def build_gif(avatar_bytes: bytes, effect: str) -> BytesIO:
+    base = Image.open(BytesIO(avatar_bytes))
+    face = circle_face(base, GIF_FACE)
+    frames = [make_frame(face, effect, i).quantize(colors=128) for i in range(GIF_FRAMES)]
+    buf = BytesIO()
+    frames[0].save(
+        buf, format="GIF", save_all=True, append_images=frames[1:],
+        duration=GIF_FRAME_MS, loop=0, disposal=2,
+    )
+    buf.seek(0)
+    return buf
+
+
+@bot.tree.command(name="頭像gif", description="把頭像做成搞笑的 GIF 動圖 🤪")
+@app_commands.describe(
+    效果="選擇搞笑主題",
+    成員="要處理誰的頭像（不填就是你自己）",
+    題目="（選填）自訂搞笑標題，不填會隨機產生",
+)
+@app_commands.choices(效果=[app_commands.Choice(name=v[0], value=k) for k, v in GIF_EFFECTS.items()])
+@app_commands.guild_only()
+async def avatar_gif(
+    interaction: discord.Interaction,
+    效果: app_commands.Choice[str],
+    成員: Optional[discord.Member] = None,
+    題目: Optional[str] = None,
+):
+    now = time.time()
+    if now - gif_last_used.get(interaction.user.id, 0) < GIF_COOLDOWN:
+        await interaction.response.send_message("⏳ 慢一點～等幾秒再做下一張！", ephemeral=True)
+        return
+    gif_last_used[interaction.user.id] = now
+
+    target = 成員 or interaction.user
+    await interaction.response.defer()
+    try:
+        data = await target.display_avatar.with_static_format("png").with_size(256).read()
+        gif = await asyncio.to_thread(build_gif, data, 效果.value)
+    except Exception as e:
+        print(f"⚠️ 頭像 GIF 製作失敗：{e}")
+        await interaction.followup.send("😵 動圖製作失敗了，請稍後再試。", ephemeral=True)
+        return
+
+    custom = (題目 or "").strip()
+    caption = custom[:100] if custom else random.choice(GIF_EFFECTS[效果.value][2]).replace("{name}", target.display_name)
+    embed = discord.Embed(title=caption[:256], color=LOVE_COLOR)
+    embed.set_image(url="attachment://avatar.gif")
+    embed.set_footer(text=f"{效果.name}・由 {interaction.user.display_name} 製作")
+    await interaction.followup.send(embed=embed, file=discord.File(gif, filename="avatar.gif"))
 
 
 # ---------- 新成員加入 ----------
