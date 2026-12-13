@@ -4,7 +4,7 @@ import random
 import time
 from collections import deque
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, Union
 from zoneinfo import ZoneInfo
 
 import discord
@@ -285,7 +285,8 @@ async def help_command(interaction: discord.Interaction):
             "`/管理員列表`：查看目前的管理員\n"
             "`/防詐開關`、`/設定防詐通知頻道`：設定防詐\n"
             "`/防詐名單`、`/解除防詐`：查看並處理被防詐處理的成員\n"
-            "`/建立領取按鈕`：建立讓成員點按鈕領取身分組的訊息"
+            "`/建立領取按鈕`：建立讓成員點按鈕領取身分組的訊息\n"
+            "`/語音偵測開關`、`/設定語音通知頻道`：語音進出通知與反覆進出禁言"
         ),
         inline=False,
     )
@@ -786,6 +787,99 @@ async def create_claim_button(
         await interaction.response.send_message("❌ 發送失敗，請檢查機器人在該頻道的權限。", ephemeral=True)
         return
     await interaction.response.send_message(f"✅ 已在 {target.mention} 建立 {身分組.mention} 的領取按鈕。", ephemeral=True)
+
+
+# ---------- 語音進出偵測 ----------
+VOICE_WINDOW = 60                      # 在幾秒內
+VOICE_THRESHOLD = 3                    # 進入語音幾次就觸發
+VOICE_TIMEOUT = timedelta(minutes=1)   # 禁言時間
+voice_tracker: dict[tuple[int, int], deque] = {}
+
+
+async def send_voice_log(guild: discord.Guild, text: str):
+    channel = guild.get_channel(guild_cfg(guild.id).get("voice_log", 0))
+    if channel is None:
+        return
+    try:
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    # 只處理進入、離開、換頻道；靜音、開鏡頭等狀態變化不處理
+    if member.bot or before.channel == after.channel:
+        return
+    guild = member.guild
+    if not guild_cfg(guild.id).get("voice_watch"):
+        return
+
+    # 1. 通知
+    if before.channel is None:
+        text = f"🔊 {member.mention} 加入了 {after.channel.mention}"
+    elif after.channel is None:
+        text = f"🔇 {member.mention} 離開了 {before.channel.mention}"
+    else:
+        text = f"🔀 {member.mention} 從 {before.channel.mention} 移到 {after.channel.mention}"
+    await send_voice_log(guild, text)
+
+    # 2. 偵測反覆進出（只算「進入語音」的次數；作者與服主不受限制）
+    if before.channel is not None or is_owner_level(member):
+        return
+    now = time.time()
+    history = voice_tracker.setdefault((guild.id, member.id), deque(maxlen=10))
+    while history and now - history[0] > VOICE_WINDOW:
+        history.popleft()
+    history.append(now)
+    if len(history) < VOICE_THRESHOLD:
+        return
+
+    history.clear()
+    try:
+        await member.timeout(VOICE_TIMEOUT, reason="反覆進出語音頻道")
+        result = "已禁言 1 分鐘"
+    except discord.HTTPException:
+        result = "但禁言失敗（機器人權限不足或身分組位階不夠）"
+    await send_voice_log(
+        guild, f"🚫 {member.mention} 在 {VOICE_WINDOW} 秒內進入語音 {VOICE_THRESHOLD} 次，{result}"
+    )
+
+
+@bot.tree.command(name="語音偵測開關", description="開啟或關閉語音進出通知與反覆進出禁言")
+@app_commands.describe(啟用="選擇開啟或關閉")
+@admin_only()
+@app_commands.guild_only()
+async def toggle_voice_watch(interaction: discord.Interaction, 啟用: bool):
+    cfg = guild_cfg(interaction.guild_id)
+    cfg["voice_watch"] = 啟用
+    save_config()
+    if not 啟用:
+        await interaction.response.send_message("✅ 語音偵測已關閉", ephemeral=True)
+        return
+    msg = (
+        f"✅ 語音偵測已開啟：會通知成員進出語音；{VOICE_WINDOW} 秒內進入語音 {VOICE_THRESHOLD} 次，"
+        "會禁言 1 分鐘。"
+    )
+    if not cfg.get("voice_log"):
+        msg += "\n⚠️ 還沒設定通知頻道，請用 /設定語音通知頻道（沒設定的話只會偵測禁言，不會發通知）。"
+    if not interaction.guild.me.guild_permissions.moderate_members:
+        msg += "\n⚠️ 機器人缺少「禁言成員」權限，禁言會失敗。"
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(name="設定語音通知頻道", description="設定語音進出通知要發送的頻道（可選文字頻道或語音頻道）")
+@app_commands.describe(頻道="通知要發送的頻道")
+@admin_only()
+@app_commands.guild_only()
+async def set_voice_log(interaction: discord.Interaction, 頻道: Union[discord.TextChannel, discord.VoiceChannel]):
+    perms = 頻道.permissions_for(interaction.guild.me)
+    if not (perms.view_channel and perms.send_messages):
+        await interaction.response.send_message(f"❌ 我在 {頻道.mention} 沒有「檢視頻道」或「發送訊息」權限。", ephemeral=True)
+        return
+    guild_cfg(interaction.guild_id)["voice_log"] = 頻道.id
+    save_config()
+    await interaction.response.send_message(f"✅ 語音進出通知將發送到 {頻道.mention}", ephemeral=True)
 
 
 # ---------- 新成員加入 ----------
