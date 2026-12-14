@@ -40,11 +40,17 @@ def load_config() -> dict:
 
 
 def save_config() -> None:
-    folder = os.path.dirname(DATA_FILE)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+    """先寫到暫存檔再替換，避免寫到一半當機把設定檔弄壞；寫入失敗只記錄，不影響機器人運作"""
+    try:
+        folder = os.path.dirname(DATA_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp_path = DATA_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, DATA_FILE)
+    except OSError as e:
+        print(f"⚠️ 設定檔儲存失敗（{DATA_FILE}）：{e}")
 
 
 config = load_config()
@@ -189,10 +195,12 @@ async def clear_welcome(interaction: discord.Interaction):
 async def show_settings(interaction: discord.Interaction):
     cfg = guild_cfg(interaction.guild_id)
     channel = interaction.guild.get_channel(cfg.get("welcome_channel", 0))
+    leave = interaction.guild.get_channel(cfg.get("leave_channel", 0))
     role = interaction.guild.get_role(cfg.get("auto_role", 0))
     await interaction.response.send_message(
         f"📋 **目前設定**\n"
         f"歡迎頻道：{channel.mention if channel else '未設定'}\n"
+        f"離開頻道：{leave.mention if leave else '未設定'}\n"
         f"自動身分組：{role.mention if role else '未設定'}",
         ephemeral=True,
     )
@@ -340,57 +348,128 @@ async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(f"🏓 Pong！機器人在線上，延遲 **{latency_ms} ms**")
 
 
+def help_pages(member) -> list:
+    """依照使用者的身分產生說明頁：一般成員只看得到一般指令，管理員才會看到管理頁面"""
+    is_member = isinstance(member, discord.Member)
+    pages = [
+        ("👥 一般指令", "所有人都能使用的指令。", [
+            ("`/ping`", "檢查機器人是否在線上"),
+            ("`/help`", "顯示這份說明"),
+            ("`/我的權限`", "查看自己的權限狀態"),
+            ("`/作者`", "查看機器人的作者"),
+            ("`/頭像gif`", f"把頭像做成搞笑 GIF 動圖（{len(GIF_EFFECTS)} 種效果）"),
+        ]),
+        ("💕 老婆老公系統", "所有人都能玩，每天可以抽一次。", [
+            ("`/抽老婆`、`/抽老公`", "隨機抽一位單身成員結婚"),
+            ("`/強制結婚`", "指定單身成員直接結婚（每天一次）"),
+            ("`/離婚`", "結束婚姻"),
+            ("`/我的婚姻`", "查看結婚證書"),
+            ("`/婚姻排行`", "結婚最久的情侶"),
+            ("`/婚姻設定`", "設定別人能不能抽到你"),
+        ]),
+    ]
+    if is_member and is_admin(member):
+        pages += [
+            ("👋 歡迎・離開・身分組", "需要作者、服主或被授權的管理員身分。", [
+                ("`/設定歡迎頻道`、`/關閉歡迎訊息`、`/測試歡迎`", "歡迎訊息"),
+                ("`/設定離開頻道`、`/關閉離開訊息`、`/測試離開`", "成員離開的再見訊息"),
+                ("`/設定自動身分組`、`/關閉自動身分組`", "新成員自動獲得的身分組（每人只給一次）"),
+                ("`/目前設定`", "查看目前的設定"),
+                ("`/建立領取按鈕`", "建立讓成員點按鈕領取身分組的訊息"),
+                ("`/設定婚姻身分組`", "限制只有某身分組能玩老婆老公系統"),
+            ]),
+            ("🚨 防詐・語音", (
+                f"防詐：{SPAM_WINDOW} 秒內發送 {SPAM_THRESHOLD} 次相同訊息，會刪除訊息、移除所有身分組並禁言。\n"
+                f"語音：{VOICE_WINDOW} 秒內進入語音 {VOICE_THRESHOLD} 次，會禁言 1 分鐘。"
+            ), [
+                ("`/防詐開關`、`/設定防詐通知頻道`", "設定防詐"),
+                ("`/防詐名單`、`/解除防詐`", "查看並處理被防詐處理的成員"),
+                ("`/語音偵測開關`、`/設定語音通知頻道`", "語音進出通知與反覆進出禁言"),
+            ]),
+            ("💬 自動回覆", "讓機器人自動回應訊息。", [
+                ("`/開關早晚安`", "開啟或關閉早安晚安回覆"),
+                ("`/回覆列表`、`/新增回覆`、`/刪除回覆`、`/重設回覆`", "自訂早安晚安的回覆內容"),
+                ("`/新增人員回覆`、`/人員回覆列表`、`/刪除人員回覆`", "指定成員發言時自動回覆"),
+            ]),
+            ("👑 授權與維護", "管理誰可以使用管理員指令。", [
+                ("`/新增管理員`、`/移除管理員`", "授權或取消管理員（只有作者與服主）"),
+                ("`/管理員列表`", "查看目前的管理員"),
+                ("`/重新整理指令`", "重新同步指令（只有作者）"),
+            ]),
+        ]
+    embeds = []
+    for index, (title, desc, lines) in enumerate(pages, start=1):
+        body = desc + "\n\n" + "\n".join(f"{cmd}：{text}" for cmd, text in lines)
+        embed = discord.Embed(title=f"📖 使用說明｜{title}", description=body, color=discord.Color.blurple())
+        embed.set_footer(text=f"第 {index}/{len(pages)} 頁・用下方按鈕或選單切換")
+        embeds.append(embed)
+    return embeds
+
+
+class HelpView(discord.ui.View):
+    def __init__(self, user_id: int, pages: list):
+        super().__init__(timeout=180)
+        self.user_id, self.pages, self.index, self.message = user_id, pages, 0, None
+
+        self.select = discord.ui.Select(
+            placeholder="📚 選擇分類",
+            options=[
+                discord.SelectOption(label=p.title.split("｜", 1)[1][:100], value=str(i))
+                for i, p in enumerate(pages)
+            ],
+            row=0,
+        )
+        self.select.callback = self.on_select
+        self.prev_button = discord.ui.Button(label="◀ 上一頁", style=discord.ButtonStyle.secondary, row=1)
+        self.prev_button.callback = self.on_prev
+        self.next_button = discord.ui.Button(label="下一頁 ▶", style=discord.ButtonStyle.primary, row=1)
+        self.next_button.callback = self.on_next
+        for item in (self.select, self.prev_button, self.next_button):
+            self.add_item(item)
+        self.refresh_state()
+
+    def refresh_state(self):
+        self.prev_button.disabled = self.index == 0
+        self.next_button.disabled = self.index >= len(self.pages) - 1
+        for option in self.select.options:
+            option.default = option.value == str(self.index)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("❌ 這不是你的說明喔，請自己輸入 /help。", ephemeral=True)
+            return False
+        return True
+
+    async def show(self, interaction: discord.Interaction):
+        self.refresh_state()
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+    async def on_prev(self, interaction: discord.Interaction):
+        self.index = max(0, self.index - 1)
+        await self.show(interaction)
+
+    async def on_next(self, interaction: discord.Interaction):
+        self.index = min(len(self.pages) - 1, self.index + 1)
+        await self.show(interaction)
+
+    async def on_select(self, interaction: discord.Interaction):
+        self.index = int(self.select.values[0])
+        await self.show(interaction)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
 @bot.tree.command(name="help", description="查看機器人的功能與使用方式")
 async def help_command(interaction: discord.Interaction):
-    embed = discord.Embed(
-        title="📖 使用說明",
-        description="我會在新成員加入時，自動發送歡迎訊息並給予指定的身分組。",
-        color=discord.Color.blurple(),
-    )
-    embed.add_field(
-        name="👥 所有人都能用",
-        value="`/ping`：檢查機器人是否在線上\n`/help`：顯示這份說明\n`/我的權限`：查看自己的權限狀態\n`/頭像gif`：把頭像做成搞笑 GIF 動圖\n`/作者`：查看機器人的作者",
-        inline=False,
-    )
-    embed.add_field(
-        name="💕 老婆老公系統（所有人）",
-        value=(
-            "`/抽老婆`、`/抽老公`：每天一次，隨機抽一位單身成員\n"
-            "`/強制結婚`：指定單身成員直接結婚（每天一次）\n"
-            "`/離婚`：結束婚姻\n"
-            "`/我的婚姻`：查看結婚證書\n"
-            "`/婚姻排行`：結婚最久的情侶\n"
-            "`/婚姻設定`：設定別人能不能抽到你"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="🛠️ 管理員指令（作者、伺服器擁有者、被授權的管理員）",
-        value=(
-            "`/設定歡迎頻道`：選擇要發送歡迎訊息的頻道\n"
-            "`/設定自動身分組`：選擇新成員自動獲得的身分組\n"
-            "`/目前設定`：查看目前的設定\n"
-            "`/測試歡迎`：預覽歡迎訊息的樣子\n"
-            "`/關閉歡迎訊息`：停止發送歡迎訊息\n"
-            "`/關閉自動身分組`：停止自動發放身分組\n"
-            "`/開關早晚安`：開啟或關閉早安晚安自動回覆\n"
-            "`/回覆列表`、`/新增回覆`、`/刪除回覆`、`/重設回覆`：自訂早安晚安的回覆內容\n"
-            "`/管理員列表`：查看目前的管理員\n"
-            "`/防詐開關`、`/設定防詐通知頻道`：設定防詐\n"
-            "`/防詐名單`、`/解除防詐`：查看並處理被防詐處理的成員\n"
-            "`/建立領取按鈕`：建立讓成員點按鈕領取身分組的訊息\n"
-            "`/語音偵測開關`、`/設定語音通知頻道`：語音進出通知與反覆進出禁言\n"
-            "`/新增人員回覆`、`/人員回覆列表`、`/刪除人員回覆`：指定成員發言時自動回覆\n"
-            "`/設定婚姻身分組`：限制只有某身分組能參加老婆老公系統"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="👑 授權指令（只有作者與伺服器擁有者）",
-        value="`/新增管理員`：授權成員使用管理員指令\n`/移除管理員`：取消成員的管理員權限\n`/重新整理指令`：重新同步指令（只有作者）",
-        inline=False,
-    )
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    pages = help_pages(interaction.user)
+    view = HelpView(interaction.user.id, pages)
+    await interaction.response.send_message(embed=pages[0], view=view, ephemeral=True)
+    view.message = await interaction.original_response()
 
 
 # ---------- 防詐（重複洗版偵測）----------
@@ -1422,6 +1501,56 @@ async def set_marriage_role(interaction: discord.Interaction, 身分組: Optiona
     )
 
 
+def build_leave_embed(member: discord.Member) -> discord.Embed:
+    guild = member.guild
+    embed = discord.Embed(
+        title="👋 再見了",
+        description=f"**{member.display_name}** 離開了 **{guild.name}**……\n目前剩下 **{guild.member_count}** 位成員。",
+        color=discord.Color(0x9AA5B1),
+    )
+    if member.joined_at:
+        embed.add_field(name="🕒 待了", value=f"{(datetime.now(TZ) - member.joined_at).days} 天", inline=False)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    return embed
+
+
+@bot.tree.command(name="設定離開頻道", description="設定成員離開時，要發送再見訊息的頻道")
+@app_commands.describe(頻道="成員離開時，再見訊息會發在這個頻道")
+@admin_only()
+@app_commands.guild_only()
+async def set_leave_channel(interaction: discord.Interaction, 頻道: discord.TextChannel):
+    perms = 頻道.permissions_for(interaction.guild.me)
+    if not (perms.send_messages and perms.embed_links):
+        await interaction.response.send_message(
+            f"❌ 我在 {頻道.mention} 沒有「發送訊息」或「嵌入連結」權限，請先調整頻道權限。", ephemeral=True
+        )
+        return
+    guild_cfg(interaction.guild_id)["leave_channel"] = 頻道.id
+    save_config()
+    await interaction.response.send_message(f"✅ 離開訊息將發送到 {頻道.mention}", ephemeral=True)
+
+
+@bot.tree.command(name="關閉離開訊息", description="停止發送成員離開的再見訊息")
+@admin_only()
+@app_commands.guild_only()
+async def clear_leave(interaction: discord.Interaction):
+    guild_cfg(interaction.guild_id).pop("leave_channel", None)
+    save_config()
+    await interaction.response.send_message("✅ 已關閉離開訊息", ephemeral=True)
+
+
+@bot.tree.command(name="測試離開", description="用你自己預覽離開訊息的樣子（不會真的離開）")
+@admin_only()
+@app_commands.guild_only()
+async def test_leave(interaction: discord.Interaction):
+    channel = interaction.guild.get_channel(guild_cfg(interaction.guild_id).get("leave_channel", 0))
+    if channel is None:
+        await interaction.response.send_message("❌ 還沒設定離開頻道，請先用 /設定離開頻道", ephemeral=True)
+        return
+    await channel.send(embed=build_leave_embed(interaction.user))
+    await interaction.response.send_message(f"✅ 已在 {channel.mention} 發送測試訊息", ephemeral=True)
+
+
 @bot.event
 async def on_member_remove(member: discord.Member):
     # 成員離開伺服器時，自動解除他的婚姻，讓另一半恢復單身
@@ -1429,6 +1558,14 @@ async def on_member_remove(member: discord.Member):
     if m:
         marriages(member.guild.id).remove(m)
         save_config()
+
+    # 發送離開訊息
+    channel = member.guild.get_channel(guild_cfg(member.guild.id).get("leave_channel", 0))
+    if channel:
+        try:
+            await channel.send(embed=build_leave_embed(member))
+        except discord.HTTPException:
+            pass
 
 
 # ---------- 頭像 GIF ----------
